@@ -1,12 +1,9 @@
 name: Publish release image
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "CodiMD release version (X.Y.Z-N)"
-        required: true
-        type: string
+  push:
+    tags:
+      - traP-*
 
 concurrency:
   group: codimd-publish-release-image
@@ -18,7 +15,6 @@ env:
   IMAGE: ghcr.io/traptitech/codimd
   # Renovate compares the numeric components using JavaScript numbers.
   VERSION_PATTERN: '^(0|[1-9][0-9]{0,14})\.(0|[1-9][0-9]{0,14})\.(0|[1-9][0-9]{0,14})-[1-9][0-9]{0,14}$'
-  VERSION: ${{ inputs.version }}
 
 jobs:
   publish:
@@ -30,26 +26,29 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Check release branch
-        run: |
-          if [[ "$GITHUB_REF" != refs/heads/traP ]]; then
-            echo "::error::Run this workflow on the traP branch. Selected ref: $GITHUB_REF."
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check release commit
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/traP; then
+            echo "::error::The tagged commit must be part of the traP branch history."
+            exit 1
+          fi
       - name: Check release version
         run: |
+          VERSION=${GITHUB_REF_NAME#traP-}
           if [[ ! "$VERSION" =~ $VERSION_PATTERN ]]; then
-            echo "::error::Enter a release version in X.Y.Z-N format, with a positive release number and at most 15 digits per component."
+            echo "::error::Use a Git tag in traP-X.Y.Z-N format, with a positive release number and at most 15 digits per component."
             exit 1
           fi
           package_version=$(jq -er '.version | strings' package.json)
           if [[ "${VERSION%-*}" != "$package_version" ]]; then
-            echo "::error::Release version $VERSION must start with the package.json version $package_version."
+            echo "::error::The X.Y.Z part of release version $VERSION must match the version in package.json ($package_version)."
             exit 1
           fi
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
       - name: Install crane
         run: |
           archive="$RUNNER_TEMP/go-containerregistry.tar.gz"
@@ -70,10 +69,10 @@ jobs:
             echo "::error::Could not list tags for $IMAGE. Check access to GHCR before retrying."
             exit 1
           fi
-          latest=$(printf '%s\n' "$tags" | sed -nE "/$VERSION_PATTERN/p" | LC_ALL=C sort -V | tail -n 1)
-          newest=$(printf '%s\n' "$latest" "$VERSION" | LC_ALL=C sort -V | tail -n 1)
-          if [[ "$newest" == "$latest" ]]; then
-            echo "::error::Release $VERSION must be newer than the latest published release $latest."
+          latest_version=$(printf '%s\n' "$tags" | sed -nE "/$VERSION_PATTERN/p" | LC_ALL=C sort -V | tail -n 1)
+          newest=$(printf '%s\n' "$latest_version" "$VERSION" | LC_ALL=C sort -V | tail -n 1)
+          if [[ "$newest" == "$latest_version" ]]; then
+            echo "::error::Release $VERSION must be newer than the latest published release $latest_version."
             exit 1
           fi
       - name: Build and publish release image
@@ -91,15 +90,15 @@ jobs:
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          release="$IMAGE:$VERSION"
-          if ! digest=$(crane digest "$release"); then
-            echo "::error::Could not verify $release after publication. Check the tag in GHCR before retrying."
+          image_ref="$IMAGE:$VERSION"
+          if ! digest=$(crane digest "$image_ref"); then
+            echo "::error::Could not verify $image_ref after publication. Check the tag in GHCR before retrying."
             exit 1
           fi
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || "$digest" != "$BUILD_DIGEST" ]]; then
-            echo "::error::Digest mismatch for $release. The build reported ${BUILD_DIGEST:-no digest}," \
+            echo "::error::Digest mismatch for $image_ref. The build reported ${BUILD_DIGEST:-no digest}," \
               "but GHCR returned $digest. Check which run published the tag."
             exit 1
           fi
-          printf 'Release: %s\n\nCommit: %s\n\nImage: %s@%s\n' \
-            "$VERSION" "$GITHUB_SHA" "$release" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Git tag: %s\n\nRelease: %s\n\nCommit: %s\n\nImage: %s@%s\n' \
+            "$GITHUB_REF_NAME" "$VERSION" "$GITHUB_SHA" "$image_ref" "$digest" >> "$GITHUB_STEP_SUMMARY"
